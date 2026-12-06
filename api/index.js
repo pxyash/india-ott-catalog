@@ -13,9 +13,22 @@ const OPERATORS = [
 ];
 const ALL_PROVIDER_IDS = OPERATORS.map((o) => o.ids).join("|");
 
-// "In Theatres" ke liye Indian languages (English nahi)
-const INDIAN_LANGS = "hi|ta|te|ml|kn|bn|mr|pa|gu|or|as|ur";
+// ---------- In Theatres settings ----------
 const THEATRE_DAYS = 45; // itne din purani release tak "in theatres" maana jayega
+// Har page par kitni movies: Hindi, South, Baaki (total 20 hona chahiye, English ke saath ya bina)
+const THEATRE_GROUPS = [
+  { name: "Hindi", langs: ["hi"], per: 10 },
+  { name: "South", langs: ["ta", "te", "ml", "kn"], per: 7 },
+  { name: "Other", langs: ["bn", "mr", "pa", "gu"], per: 3 }
+];
+// true karoge to Hollywood (English) movies bhi sabse neeche aayengi
+const THEATRE_INCLUDE_ENGLISH = false;
+if (THEATRE_INCLUDE_ENGLISH) {
+  THEATRE_GROUPS[0].per = 8;
+  THEATRE_GROUPS[1].per = 5;
+  THEATRE_GROUPS[2].per = 3;
+  THEATRE_GROUPS.push({ name: "English", langs: ["en"], per: 4 });
+}
 
 const PAGE_SIZE = 20;
 const HINDI_PER_PAGE = 12;
@@ -27,14 +40,14 @@ const ONLY_ON_OTT_IN_SEARCH = false;
 const TYPE_LABEL = { movie: "Movies", series: "Series" };
 
 const SPECIAL_ROWS = [
-  { id: "in-theatres", type: "movie", name: "In Theatres • Indian Languages" },
+  { id: "in-theatres", type: "movie", name: "In Theatres • Trending (Hindi, South, Others)" },
   { id: "ott-hindi-movies", type: "movie", name: "Latest on OTT • Hindi Movies" },
   { id: "ott-hindi-series", type: "series", name: "Latest on OTT • Hindi Series" }
 ];
 
 const manifest = {
   id: "community.india.ott.catalog",
-  version: "1.5.0",
+  version: "1.6.0",
   name: "India OTT Catalog",
   description:
     "In theatres, latest OTT Hindi movies and series, and operator-wise recently added and older titles on major streaming platforms in India. This product uses the TMDB API but is not endorsed or certified by TMDB.",
@@ -213,70 +226,99 @@ async function getCatalog(type, op, bucket, skip) {
   return { metas };
 }
 
-// ---------- Teen special rows ----------
-function specialParams(id, page, fallback) {
+// ---------- In Theatres (Hindi -> South -> Others, har group trending) ----------
+function theatreQuery(lang, page) {
+  return new URLSearchParams({
+    api_key: KEY,
+    language: "en-US",
+    include_adult: "false",
+    region: "IN",
+    with_release_type: "2|3", // theatrical
+    "release_date.gte": daysAgo(THEATRE_DAYS),
+    "release_date.lte": isoDate(new Date()),
+    with_original_language: lang,
+    sort_by: "popularity.desc",
+    page: String(page)
+  }).toString();
+}
+
+// Ek group (jaise South = ta, te, ml, kn) ki movies, popularity ke order mein, [start, start+count)
+async function theatreGroup(langs, start, count) {
+  const pages = Math.min(3, Math.max(1, Math.ceil((start + count) / 20)));
+  const calls = [];
+  for (const lang of langs) {
+    for (let pg = 1; pg <= pages; pg++) {
+      calls.push(
+        tmdb(`/discover/movie?${theatreQuery(lang, pg)}`)
+          .then((d) => d.results || [])
+          .catch(() => [])
+      );
+    }
+  }
+  const merged = dedupe((await Promise.all(calls)).flat());
+  merged.sort((a, b) => (b.popularity || 0) - (a.popularity || 0));
+  return merged.slice(start, start + count);
+}
+
+async function getTheatres(skip) {
+  const pageIndex = Math.floor(skip / PAGE_SIZE);
+  const groups = await Promise.all(
+    THEATRE_GROUPS.map((g) => theatreGroup(g.langs, pageIndex * g.per, g.per))
+  );
+  const ordered = dedupe(groups.flat()); // Hindi, phir South, phir baaki
+  const metas = (await Promise.all(ordered.map((i) => toMeta(i, "movie", false)))).filter(Boolean);
+  return { metas };
+}
+
+// ---------- Latest on OTT (Hindi movies / series) ----------
+function ottParams(id, page, fallback) {
   const today = isoDate(new Date());
   const base = {
     api_key: KEY,
     language: "en-US",
     include_adult: "false",
-    page: String(page)
+    page: String(page),
+    watch_region: "IN",
+    with_watch_providers: ALL_PROVIDER_IDS,
+    with_watch_monetization_types: "flatrate",
+    with_original_language: "hi"
   };
 
-  if (id === "in-theatres") {
-    return {
-      ...base,
-      region: "IN",
-      with_release_type: "2|3", // theatrical
-      "release_date.gte": daysAgo(THEATRE_DAYS),
-      "release_date.lte": today,
-      with_original_language: INDIAN_LANGS,
-      sort_by: "primary_release_date.desc"
-    };
-  }
-
   if (id === "ott-hindi-movies") {
-    const p = {
-      ...base,
-      watch_region: "IN",
-      with_watch_providers: ALL_PROVIDER_IDS,
-      with_watch_monetization_types: "flatrate",
-      with_original_language: "hi"
-    };
     if (!fallback) {
       // India mein digital (OTT) release date ke hisaab se
-      p.region = "IN";
-      p.with_release_type = "4";
-      p["release_date.lte"] = today;
-      p.sort_by = "release_date.desc";
-    } else {
-      // Digital date data na mile to normal release date se
-      p["primary_release_date.lte"] = today;
-      p["primary_release_date.gte"] = daysAgo(365);
-      p.sort_by = "primary_release_date.desc";
+      return {
+        ...base,
+        region: "IN",
+        with_release_type: "4",
+        "release_date.lte": today,
+        sort_by: "release_date.desc"
+      };
     }
-    return p;
+    // Digital date data na mile to normal release date se
+    return {
+      ...base,
+      "primary_release_date.lte": today,
+      "primary_release_date.gte": daysAgo(365),
+      sort_by: "primary_release_date.desc"
+    };
   }
 
   // ott-hindi-series
   return {
     ...base,
-    watch_region: "IN",
-    with_watch_providers: ALL_PROVIDER_IDS,
-    with_watch_monetization_types: "flatrate",
-    with_original_language: "hi",
     "first_air_date.lte": today,
     sort_by: "first_air_date.desc"
   };
 }
 
-async function getSpecial(id, skip) {
+async function getOtt(id, skip) {
   const page = Math.floor(skip / PAGE_SIZE) + 1;
   const type = id === "ott-hindi-series" ? "series" : "movie";
   const kind = type === "movie" ? "movie" : "tv";
 
   const run = (fallback) =>
-    tmdb(`/discover/${kind}?${new URLSearchParams(specialParams(id, page, fallback))}`)
+    tmdb(`/discover/${kind}?${new URLSearchParams(ottParams(id, page, fallback))}`)
       .then((d) => d.results || [])
       .catch(() => []);
 
@@ -432,8 +474,11 @@ module.exports = async (req, res) => {
           data = await getSearch(type, extra.search, skip);
           res.setHeader("Cache-Control", "public, s-maxage=600");
         }
+      } else if (id === "in-theatres" && type === "movie") {
+        data = await getTheatres(skip);
+        res.setHeader("Cache-Control", "public, s-maxage=3600, stale-while-revalidate=86400");
       } else if (SPECIAL_ROWS.some((r) => r.id === id && r.type === type)) {
-        data = await getSpecial(id, skip);
+        data = await getOtt(id, skip);
         res.setHeader("Cache-Control", "public, s-maxage=3600, stale-while-revalidate=86400");
       } else {
         const sm = id.match(/^(.+)-(new|old)$/);
