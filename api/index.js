@@ -1,7 +1,9 @@
 const KEY = process.env.TMDB_KEY;
 const TMDB = "https://api.themoviedb.org/3";
-const CINEMETA = "https://v3-cinemeta.strem.io";
-const TVMAZE = "https://api.tvmaze.com";
+
+// Metadata yahan se aayega (Nuvio Catalog addon, region IN)
+const NUVIO_META_BASE =
+  "https://catalog.nuvio.tv/%7B%22language%22%3A%22en-US%22%2C%22region%22%3A%22IN%22%7D";
 
 // Operators. Row ke naam mein "label" dikhega.
 // Koi operator nahi chahiye to uski poori line hata do.
@@ -49,7 +51,7 @@ const SPECIAL_ROWS = [
 
 const manifest = {
   id: "community.india.ott.catalog",
-  version: "1.8.0",
+  version: "1.9.0",
   name: "India OTT Catalog",
   description:
     "In theatres, latest OTT Hindi movies and series, and operator-wise recently added and older titles on major streaming platforms in India. This product uses the TMDB API but is not endorsed or certified by TMDB.",
@@ -100,14 +102,6 @@ async function getJson(url, timeoutMs = 6000) {
 
 async function tmdb(path, timeoutMs = 5000) {
   return getJson(`${TMDB}${path}`, timeoutMs);
-}
-
-// Galat date aaye to crash na ho
-function safeISO(d, fallback) {
-  const t = new Date(d);
-  if (!isNaN(t.getTime())) return t.toISOString();
-  const f = new Date(fallback || "2000-01-01");
-  return (isNaN(f.getTime()) ? new Date("2000-01-01") : f).toISOString();
 }
 
 // ---------- Date helpers ----------
@@ -368,212 +362,18 @@ async function getSearch(type, query, skip) {
   return { metas };
 }
 
-// =====================================================
-//  META: Cinemeta + TMDB + TVmaze
-// =====================================================
-
-// ---------- Source 1: Cinemeta ----------
-async function getCinemeta(type, imdbId) {
+// ---------- META: sirf Nuvio Catalog addon se ----------
+async function getMeta(type, id) {
   try {
-    const d = await getJson(`${CINEMETA}/meta/${type}/${imdbId}.json`, 6000);
-    return d && d.meta ? d.meta : null;
-  } catch {
-    return null;
+    const d = await getJson(
+      `${NUVIO_META_BASE}/meta/${type}/${encodeURIComponent(id)}.json`,
+      12000
+    );
+    if (d && d.meta) return d.meta;
+  } catch (e) {
+    // fail hua to null
   }
-}
-
-function normalizeCinemetaVideos(imdbId, videos) {
-  return (videos || [])
-    .filter((v) => v && v.season > 0 && v.episode > 0)
-    .map((v) => ({
-      id: `${imdbId}:${v.season}:${v.episode}`,
-      title: v.title || v.name || `Episode ${v.episode}`,
-      season: v.season,
-      episode: v.episode,
-      released: safeISO(v.released || v.firstAired),
-      overview: v.overview || undefined,
-      thumbnail: v.thumbnail || undefined
-    }));
-}
-
-// ---------- Source 3: TVmaze (free, key nahi chahiye) ----------
-async function getTvmazeVideos(imdbId) {
-  try {
-    const show = await getJson(`${TVMAZE}/lookup/shows?imdb=${imdbId}`, 6000);
-    if (!show || !show.id) return [];
-    const eps = await getJson(`${TVMAZE}/shows/${show.id}/episodes`, 8000);
-    return (eps || [])
-      .filter((e) => e.season > 0 && e.number)
-      .map((e) => ({
-        id: `${imdbId}:${e.season}:${e.number}`,
-        title: e.name || `Episode ${e.number}`,
-        season: e.season,
-        episode: e.number,
-        released: safeISO(e.airstamp || e.airdate),
-        overview: e.summary ? e.summary.replace(/<[^>]+>/g, "").trim() || undefined : undefined,
-        thumbnail: e.image && e.image.medium ? e.image.medium : undefined
-      }));
-  } catch {
-    return [];
-  }
-}
-
-// ---------- Source 2: TMDB (seasons chhote groups mein + retry) ----------
-async function fetchSeasons(tvId, seasonNumbers) {
-  const out = {};
-  let failed = false;
-  const chunks = [];
-  for (let i = 0; i < seasonNumbers.length; i += 8) {
-    chunks.push(seasonNumbers.slice(i, i + 8));
-  }
-
-  await Promise.all(
-    chunks.map(async (ch) => {
-      try {
-        const r = await tmdb(
-          `/tv/${tvId}?api_key=${KEY}&language=en-US&append_to_response=${ch
-            .map((n) => `season/${n}`)
-            .join(",")}`,
-          10000
-        );
-        for (const n of ch) if (r[`season/${n}`]) out[n] = r[`season/${n}`];
-      } catch (e) {
-        // niche alag se try honge
-      }
-      await Promise.all(
-        ch
-          .filter((n) => !out[n])
-          .map(async (n) => {
-            try {
-              out[n] = await tmdb(
-                `/tv/${tvId}/season/${n}?api_key=${KEY}&language=en-US`,
-                10000
-              );
-            } catch (e) {
-              failed = true;
-            }
-          })
-      );
-    })
-  );
-  return { out, failed };
-}
-
-// Return: { meta, partial } ya null
-async function getTmdbMeta(type, imdbId) {
-  const kind = type === "movie" ? "movie" : "tv";
-  const found = await tmdb(
-    `/find/${imdbId}?api_key=${KEY}&external_source=imdb_id&language=en-US`
-  );
-  const results = (kind === "movie" ? found.movie_results : found.tv_results) || [];
-  const hit = results[0];
-  if (!hit) return null;
-
-  const d = await tmdb(
-    `/${kind}/${hit.id}?api_key=${KEY}&language=en-US&append_to_response=credits`,
-    8000
-  );
-  const date = d.release_date || d.first_air_date || "";
-  const crew = (d.credits && d.credits.crew) || [];
-  const cast = (d.credits && d.credits.cast) || [];
-
-  const meta = {
-    id: imdbId,
-    type,
-    name: d.title || d.name,
-    poster: d.poster_path ? `https://image.tmdb.org/t/p/w500${d.poster_path}` : undefined,
-    background: d.backdrop_path
-      ? `https://image.tmdb.org/t/p/w1280${d.backdrop_path}`
-      : undefined,
-    description: d.overview,
-    releaseInfo: date.slice(0, 4),
-    released: date ? safeISO(date) : undefined,
-    genres: (d.genres || []).map((g) => g.name),
-    cast: cast.slice(0, 10).map((c) => c.name),
-    director: crew.filter((c) => c.job === "Director").map((c) => c.name),
-    imdbRating: d.vote_average ? d.vote_average.toFixed(1) : undefined
-  };
-
-  if (kind === "movie") {
-    if (d.runtime) meta.runtime = `${d.runtime} min`;
-    return { meta, partial: false };
-  }
-
-  const seasonList = (d.seasons || []).filter((s) => s.season_number > 0);
-  const seasonNumbers = seasonList.map((s) => s.season_number);
-  const { out: seasonData, failed } = await fetchSeasons(hit.id, seasonNumbers);
-
-  meta.videos = [];
-  for (const sn of seasonNumbers) {
-    const sd = seasonData[sn];
-    if (sd && sd.episodes && sd.episodes.length) {
-      for (const e of sd.episodes) {
-        meta.videos.push({
-          id: `${imdbId}:${e.season_number}:${e.episode_number}`,
-          title: e.name || `Episode ${e.episode_number}`,
-          season: e.season_number,
-          episode: e.episode_number,
-          released: safeISO(e.air_date || sd.air_date || date),
-          overview: e.overview || undefined,
-          thumbnail: e.still_path ? `https://image.tmdb.org/t/p/w300${e.still_path}` : undefined
-        });
-      }
-    } else {
-      const info = seasonList.find((s) => s.season_number === sn);
-      const count = (info && info.episode_count) || 0;
-      for (let ep = 1; ep <= count; ep++) {
-        meta.videos.push({
-          id: `${imdbId}:${sn}:${ep}`,
-          title: `Episode ${ep}`,
-          season: sn,
-          episode: ep,
-          released: safeISO((info && info.air_date) || date)
-        });
-      }
-    }
-  }
-  meta.videos.sort((a, b) => a.season - b.season || a.episode - b.episode);
-  return { meta, partial: failed };
-}
-
-// ---------- Teeno ko jodkar final meta ----------
-// Return: { meta, partial } ya null
-async function getMeta(type, imdbId) {
-  const [tm, cm] = await Promise.all([
-    getTmdbMeta(type, imdbId).catch(() => null),
-    getCinemeta(type, imdbId)
-  ]);
-  if (!tm && !cm) return null;
-
-  // Movie: TMDB, na mile to Cinemeta
-  if (type === "movie") {
-    if (tm) return { meta: tm.meta, partial: false };
-    return { meta: { ...cm, id: imdbId, type }, partial: false };
-  }
-
-  // Series: base detail TMDB se, na mile to Cinemeta se
-  const base = tm ? { ...tm.meta } : { ...cm, id: imdbId, type };
-  const tmdbVideos = tm && tm.meta.videos ? tm.meta.videos : [];
-  const cmVideos = cm ? normalizeCinemetaVideos(imdbId, cm.videos) : [];
-
-  // Jisme zyada episodes, wahi. Barabar ho to Cinemeta (IMDb numbering)
-  let best = cmVideos.length >= tmdbVideos.length ? cmVideos : tmdbVideos;
-  let bestIsTmdb = best === tmdbVideos;
-
-  // Dono mein kam episodes hon to TVmaze bhi check karo
-  if (best.length <= 3) {
-    const tv = await getTvmazeVideos(imdbId);
-    if (tv.length > best.length) {
-      best = tv;
-      bestIsTmdb = false;
-    }
-  }
-
-  best = [...best].sort((a, b) => a.season - b.season || a.episode - b.episode);
-  base.videos = best;
-
-  const partial = best.length <= 1 || (bestIsTmdb && tm && tm.partial);
-  return { meta: base, partial };
+  return null;
 }
 
 // ---------- Server ----------
@@ -592,20 +392,19 @@ module.exports = async (req, res) => {
   const mm = path.match(/^\/meta\/(movie|series)\/([^/]+)\.json$/);
   if (mm) {
     const [, type, id] = mm;
-    try {
-      const result = await getMeta(type, decodeURIComponent(id));
-      if (!result) return res.status(404).send(JSON.stringify({ meta: null }));
-      // Adhoora data ho to sirf 2 minute cache, warna 12 ghante
-      res.setHeader(
-        "Cache-Control",
-        result.partial
-          ? "public, s-maxage=120"
-          : "public, s-maxage=43200, stale-while-revalidate=86400"
-      );
-      return res.status(200).send(JSON.stringify({ meta: result.meta }));
-    } catch (e) {
+    const meta = await getMeta(type, decodeURIComponent(id));
+    if (!meta) {
+      res.setHeader("Cache-Control", "no-store");
       return res.status(404).send(JSON.stringify({ meta: null }));
     }
+    // Series mein 1 ya kam episode ho to sirf 2 minute cache, warna movie 12 ghante, series 1 ghanta
+    const eps = Array.isArray(meta.videos) ? meta.videos.length : 0;
+    let cache = "public, s-maxage=43200, stale-while-revalidate=86400";
+    if (type === "series") {
+      cache = eps <= 1 ? "public, s-maxage=120" : "public, s-maxage=3600";
+    }
+    res.setHeader("Cache-Control", cache);
+    return res.status(200).send(JSON.stringify({ meta }));
   }
 
   const m = path.match(/^\/catalog\/(movie|series)\/([^/]+?)(?:\/([^/]+?))?\.json$/);
