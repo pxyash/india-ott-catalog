@@ -1,15 +1,16 @@
 const KEY = process.env.TMDB_KEY;
 const TMDB = "https://api.themoviedb.org/3";
 
-const PROVIDERS = {
-  "Netflix": 8,
-  "Prime Video": 119,
-  "JioHotstar": "2336|122",
-  "ZEE5": 232,
-  "SonyLIV": 237,
-  "Apple TV+": 350
-};
-const ALL_PROVIDERS = Object.values(PROVIDERS).join("|");
+// Operators. Row ke naam mein "label" dikhega.
+// Koi operator nahi chahiye to uski poori line hata do.
+const OPERATORS = [
+  { slug: "netflix", label: "Netflix", ids: "8" },
+  { slug: "prime", label: "Prime Video", ids: "119" },
+  { slug: "jiohotstar", label: "JioHotstar", ids: "2336|122" },
+  { slug: "zee5", label: "ZEE5", ids: "232" },
+  { slug: "sonyliv", label: "SonyLIV", ids: "237" },
+  { slug: "appletv", label: "Apple TV+", ids: "350" }
+];
 
 const PAGE_SIZE = 20;
 const HINDI_PER_PAGE = 12;
@@ -18,64 +19,68 @@ const ENGLISH_PER_PAGE = PAGE_SIZE - HINDI_PER_PAGE; // 8
 // true karoge to search sirf India ke OTT par available titles dikhayega (slow)
 const ONLY_ON_OTT_IN_SEARCH = false;
 
-const LISTS = {
-  month0: "New This Month",
-  month1: "New Last Month",
-  month2: "New 2 Months Ago",
-  popular: "Popular",
-  classics: "Classics",
-  gems: "Hidden Gems"
-};
+const TYPE_LABEL = { movie: "Movies", series: "Series" };
 
 const manifest = {
   id: "community.india.ott.catalog",
-  version: "1.2.0",
+  version: "1.4.0",
   name: "India OTT Catalog",
   description:
-    "Month-wise new, popular, classic and hidden gem titles on major streaming platforms in India. Hindi first, then English. This product uses the TMDB API but is not endorsed or certified by TMDB.",
+    "Operator-wise recently added (last 3 months) and older titles on major streaming platforms in India. Hindi first, then English. This product uses the TMDB API but is not endorsed or certified by TMDB.",
   resources: ["catalog", "meta"],
   types: ["movie", "series"],
   idPrefixes: ["tt"],
-  catalogs: ["movie", "series"].flatMap((type) => [
-    ...Object.entries(LISTS).map(([id, label]) => ({
-      type,
-      id,
-      name: `${label} (India OTT)`,
-      extra: [
-        { name: "genre", options: ["All", ...Object.keys(PROVIDERS)] },
-        { name: "skip" }
-      ]
-    })),
-    {
+  catalogs: [
+    ...OPERATORS.flatMap((op) =>
+      ["movie", "series"].flatMap((type) => [
+        {
+          type,
+          id: `${op.slug}-new`,
+          name: `${op.label} ${TYPE_LABEL[type]} • Recently Added (3 Months)`,
+          extra: [{ name: "skip" }]
+        },
+        {
+          type,
+          id: `${op.slug}-old`,
+          name: `${op.label} ${TYPE_LABEL[type]} • Older Titles`,
+          extra: [{ name: "skip" }]
+        }
+      ])
+    ),
+    ...["movie", "series"].map((type) => ({
       type,
       id: "search",
       name: "India OTT Search",
       extra: [{ name: "search", isRequired: true }, { name: "skip" }]
-    }
-  ])
+    }))
+  ]
 };
 
+// ---------- TMDB helper (5 second timeout) ----------
 async function tmdb(path) {
-  const r = await fetch(`${TMDB}${path}`);
+  const r = await fetch(`${TMDB}${path}`, { signal: AbortSignal.timeout(5000) });
   if (!r.ok) throw new Error(`TMDB ${r.status}`);
   return r.json();
 }
 
-// offset 0 = is mahine, 1 = pichla mahina, 2 = usse pichla
-function monthRange(offset) {
+// ---------- Date helpers ----------
+// "Recently added" = is mahine ki 1 tareekh se 2 mahine pehle ki 1 tareekh tak (total 3 mahine)
+function boundaries() {
   const now = new Date();
-  const start = new Date(Date.UTC(now.getUTCFullYear(), now.getUTCMonth() - offset, 1));
-  const end = new Date(Date.UTC(now.getUTCFullYear(), now.getUTCMonth() - offset + 1, 0));
-  const today = now.toISOString().slice(0, 10);
-  let endStr = end.toISOString().slice(0, 10);
-  if (endStr > today) endStr = today;
-  return { gte: start.toISOString().slice(0, 10), lte: endStr };
+  const y = now.getUTCFullYear();
+  const m = now.getUTCMonth();
+  const iso = (d) => d.toISOString().slice(0, 10);
+  return {
+    today: iso(now),
+    newStart: iso(new Date(Date.UTC(y, m - 2, 1))), // 3 mahine pehle ka start
+    oldEnd: iso(new Date(Date.UTC(y, m - 2, 0))) // uske ek din pehle tak = "older"
+  };
 }
 
-function buildQuery(type, list, provider, page, lang) {
+function buildQuery(type, bucket, provider, page, lang) {
   const isMovie = type === "movie";
-  const today = new Date().toISOString().slice(0, 10);
   const dateField = isMovie ? "primary_release_date" : "first_air_date";
+  const b = boundaries();
 
   const p = {
     api_key: KEY,
@@ -85,49 +90,28 @@ function buildQuery(type, list, provider, page, lang) {
     with_watch_providers: provider,
     with_original_language: lang,
     include_adult: "false",
+    sort_by: `${dateField}.desc`, // sabse nayi sabse pehle
     page: String(page)
   };
 
-  p[`${dateField}.lte`] = today;
-
-  const monthMatch = /^month(\d)$/.exec(list);
-  if (monthMatch) {
-    const r = monthRange(parseInt(monthMatch[1], 10));
-    if (isMovie) {
-      p["primary_release_date.gte"] = r.gte;
-      p["primary_release_date.lte"] = r.lte;
-      p.sort_by = "primary_release_date.desc";
-    } else {
-      // series: us mahine mein jin shows ke episodes aaye (naye shows + naye seasons)
-      delete p["first_air_date.lte"];
-      p["air_date.gte"] = r.gte;
-      p["air_date.lte"] = r.lte;
-      p.sort_by = "first_air_date.desc";
-    }
-  } else if (list === "popular") {
-    p.sort_by = "popularity.desc";
-  } else if (list === "classics") {
-    p[`${dateField}.lte`] = "1999-12-31";
-    p.sort_by = "vote_average.desc";
-    p["vote_average.gte"] = "7.3";
-    p["vote_count.gte"] = "300";
-  } else if (list === "gems") {
-    p.sort_by = "vote_average.desc";
-    p["vote_average.gte"] = "7.2";
-    p["vote_count.gte"] = "80";
-    p["vote_count.lte"] = "1500";
+  if (bucket === "new") {
+    p[`${dateField}.gte`] = b.newStart;
+    p[`${dateField}.lte`] = b.today;
+  } else {
+    p[`${dateField}.lte`] = b.oldEnd;
+    p["vote_count.gte"] = "10"; // bilkul anjaan titles hatane ke liye
   }
   return new URLSearchParams(p).toString();
 }
 
 // TMDB discover query se items [start, start+count) nikalta hai (20 per page)
-async function fetchRange(kind, type, list, provider, lang, start, count) {
+async function fetchRange(kind, type, bucket, provider, lang, start, count) {
   const firstPage = Math.floor(start / 20) + 1;
   const lastPage = Math.floor((start + count - 1) / 20) + 1;
   const pages = [];
   for (let pg = firstPage; pg <= lastPage; pg++) {
     pages.push(
-      tmdb(`/discover/${kind}?${buildQuery(type, list, provider, pg, lang)}`)
+      tmdb(`/discover/${kind}?${buildQuery(type, bucket, provider, pg, lang)}`)
         .then((d) => d.results || [])
         .catch(() => [])
     );
@@ -147,17 +131,28 @@ async function isOnOtt(kind, id) {
   }
 }
 
+// ---------- IMDb ID cache ----------
+const imdbCache = new Map();
+async function getImdbId(kind, id) {
+  const k = `${kind}:${id}`;
+  if (imdbCache.has(k)) return imdbCache.get(k);
+  const ext = await tmdb(`/${kind}/${id}/external_ids?api_key=${KEY}`);
+  const imdb = ext.imdb_id || null;
+  imdbCache.set(k, imdb);
+  return imdb;
+}
+
 async function toMeta(item, type, checkOtt) {
   const kind = type === "movie" ? "movie" : "tv";
   try {
-    const [ext, ok] = await Promise.all([
-      tmdb(`/${kind}/${item.id}/external_ids?api_key=${KEY}`),
+    const [imdb, ok] = await Promise.all([
+      getImdbId(kind, item.id),
       checkOtt ? isOnOtt(kind, item.id) : Promise.resolve(true)
     ]);
-    if (!ext.imdb_id || !ok) return null;
+    if (!imdb || !ok) return null;
     const date = item.release_date || item.first_air_date || "";
     return {
-      id: ext.imdb_id,
+      id: imdb,
       type,
       name: item.title || item.name,
       poster: item.poster_path
@@ -180,15 +175,14 @@ function dedupe(items) {
   return items.filter((it) => (seen.has(it.id) ? false : (seen.add(it.id), true)));
 }
 
-async function getCatalog(type, list, genre, skip) {
-  const provider =
-    genre && PROVIDERS[genre] ? String(PROVIDERS[genre]) : ALL_PROVIDERS;
+// ---------- Catalog ----------
+async function getCatalog(type, op, bucket, skip) {
   const kind = type === "movie" ? "movie" : "tv";
   const pageIndex = Math.floor(skip / PAGE_SIZE);
 
   const [hindi, english] = await Promise.all([
-    fetchRange(kind, type, list, provider, "hi", pageIndex * HINDI_PER_PAGE, HINDI_PER_PAGE),
-    fetchRange(kind, type, list, provider, "en", pageIndex * ENGLISH_PER_PAGE, ENGLISH_PER_PAGE)
+    fetchRange(kind, type, bucket, op.ids, "hi", pageIndex * HINDI_PER_PAGE, HINDI_PER_PAGE),
+    fetchRange(kind, type, bucket, op.ids, "en", pageIndex * ENGLISH_PER_PAGE, ENGLISH_PER_PAGE)
   ]);
 
   const merged = dedupe([...hindi, ...english]);
@@ -196,6 +190,7 @@ async function getCatalog(type, list, genre, skip) {
   return { metas };
 }
 
+// ---------- Search ----------
 async function getSearch(type, query, skip) {
   const kind = type === "movie" ? "movie" : "tv";
   const page = Math.floor(skip / PAGE_SIZE) + 1;
@@ -219,13 +214,14 @@ async function getSearch(type, query, skip) {
   return { metas };
 }
 
-// Title khulne par detail (movie info / series ke episodes)
+// ---------- Meta (title ki detail / series ke episodes) ----------
 async function getMeta(type, imdbId) {
   const kind = type === "movie" ? "movie" : "tv";
   const found = await tmdb(
     `/find/${imdbId}?api_key=${KEY}&external_source=imdb_id&language=en-US`
   );
-  const hit = (kind === "movie" ? found.movie_results : found.tv_results || [])[0];
+  const results = (kind === "movie" ? found.movie_results : found.tv_results) || [];
+  const hit = results[0];
   if (!hit) return null;
 
   const d = await tmdb(
@@ -257,15 +253,26 @@ async function getMeta(type, imdbId) {
     return meta;
   }
 
-  // Series: har season ke episodes
+  // Series: ek call mein 20 seasons tak
   const seasons = (d.seasons || []).filter((s) => s.season_number > 0).slice(0, 40);
-  const seasonData = await Promise.all(
-    seasons.map((s) =>
-      tmdb(`/tv/${hit.id}/season/${s.season_number}?api_key=${KEY}&language=en-US`).catch(
-        () => null
-      )
+  const chunks = [];
+  for (let i = 0; i < seasons.length; i += 20) chunks.push(seasons.slice(i, i + 20));
+  const results2 = await Promise.all(
+    chunks.map((ch) =>
+      tmdb(
+        `/tv/${hit.id}?api_key=${KEY}&language=en-US&append_to_response=${ch
+          .map((s) => `season/${s.season_number}`)
+          .join(",")}`
+      ).catch(() => null)
     )
   );
+  const seasonData = [];
+  for (const r of results2) {
+    if (!r) continue;
+    for (const key of Object.keys(r)) {
+      if (/^season\/\d+$/.test(key)) seasonData.push(r[key]);
+    }
+  }
 
   meta.videos = [];
   for (const sd of seasonData) {
@@ -285,6 +292,7 @@ async function getMeta(type, imdbId) {
   return meta;
 }
 
+// ---------- Server ----------
 module.exports = async (req, res) => {
   res.setHeader("Access-Control-Allow-Origin", "*");
   res.setHeader("Access-Control-Allow-Headers", "*");
@@ -312,21 +320,24 @@ module.exports = async (req, res) => {
 
   const m = path.match(/^\/catalog\/(movie|series)\/([^/]+?)(?:\/([^/]+?))?\.json$/);
   if (m) {
-    const [, type, list, extraStr] = m;
+    const [, type, id, extraStr] = m;
     const extra = Object.fromEntries(new URLSearchParams(extraStr || ""));
     const skip = parseInt(extra.skip || "0", 10) || 0;
 
     try {
-      let data;
-      if (list === "search") {
-        if (!extra.search) return res.status(200).send(JSON.stringify({ metas: [] }));
-        data = await getSearch(type, extra.search, skip);
-        res.setHeader("Cache-Control", "public, s-maxage=600");
-      } else if (LISTS[list]) {
-        data = await getCatalog(type, list, extra.genre, skip);
-        res.setHeader("Cache-Control", "public, s-maxage=3600, stale-while-revalidate=86400");
+      let data = { metas: [] };
+      if (id === "search") {
+        if (extra.search) {
+          data = await getSearch(type, extra.search, skip);
+          res.setHeader("Cache-Control", "public, s-maxage=600");
+        }
       } else {
-        data = { metas: [] };
+        const sm = id.match(/^(.+)-(new|old)$/);
+        const op = sm && OPERATORS.find((o) => o.slug === sm[1]);
+        if (op) {
+          data = await getCatalog(type, op, sm[2], skip);
+          res.setHeader("Cache-Control", "public, s-maxage=3600, stale-while-revalidate=86400");
+        }
       }
       return res.status(200).send(JSON.stringify(data));
     } catch (e) {
