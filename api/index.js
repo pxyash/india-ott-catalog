@@ -1,7 +1,6 @@
 const KEY = process.env.TMDB_KEY;
 const TMDB = "https://api.themoviedb.org/3";
 
-// Verify these IDs for India (Step 6 dekho)
 const PROVIDERS = {
   "Netflix": 8,
   "Prime Video": 119,
@@ -20,7 +19,9 @@ const ENGLISH_PER_PAGE = PAGE_SIZE - HINDI_PER_PAGE; // 8
 const ONLY_ON_OTT_IN_SEARCH = false;
 
 const LISTS = {
-  recent: "Recently Added",
+  month0: "New This Month",
+  month1: "New Last Month",
+  month2: "New 2 Months Ago",
   popular: "Popular",
   classics: "Classics",
   gems: "Hidden Gems"
@@ -28,11 +29,11 @@ const LISTS = {
 
 const manifest = {
   id: "community.india.ott.catalog",
-  version: "1.1.0",
+  version: "1.2.0",
   name: "India OTT Catalog",
   description:
-    "Recently added, popular, classic and hidden gem titles on major streaming platforms in India. Hindi first, then English. This product uses the TMDB API but is not endorsed or certified by TMDB.",
-  resources: ["catalog"],
+    "Month-wise new, popular, classic and hidden gem titles on major streaming platforms in India. Hindi first, then English. This product uses the TMDB API but is not endorsed or certified by TMDB.",
+  resources: ["catalog", "meta"],
   types: ["movie", "series"],
   idPrefixes: ["tt"],
   catalogs: ["movie", "series"].flatMap((type) => [
@@ -60,6 +61,17 @@ async function tmdb(path) {
   return r.json();
 }
 
+// offset 0 = is mahine, 1 = pichla mahina, 2 = usse pichla
+function monthRange(offset) {
+  const now = new Date();
+  const start = new Date(Date.UTC(now.getUTCFullYear(), now.getUTCMonth() - offset, 1));
+  const end = new Date(Date.UTC(now.getUTCFullYear(), now.getUTCMonth() - offset + 1, 0));
+  const today = now.toISOString().slice(0, 10);
+  let endStr = end.toISOString().slice(0, 10);
+  if (endStr > today) endStr = today;
+  return { gte: start.toISOString().slice(0, 10), lte: endStr };
+}
+
 function buildQuery(type, list, provider, page, lang) {
   const isMovie = type === "movie";
   const today = new Date().toISOString().slice(0, 10);
@@ -78,9 +90,20 @@ function buildQuery(type, list, provider, page, lang) {
 
   p[`${dateField}.lte`] = today;
 
-  if (list === "recent") {
-    p.sort_by = `${dateField}.desc`;
-    p["vote_count.gte"] = "5";
+  const monthMatch = /^month(\d)$/.exec(list);
+  if (monthMatch) {
+    const r = monthRange(parseInt(monthMatch[1], 10));
+    if (isMovie) {
+      p["primary_release_date.gte"] = r.gte;
+      p["primary_release_date.lte"] = r.lte;
+      p.sort_by = "primary_release_date.desc";
+    } else {
+      // series: us mahine mein jin shows ke episodes aaye (naye shows + naye seasons)
+      delete p["first_air_date.lte"];
+      p["air_date.gte"] = r.gte;
+      p["air_date.lte"] = r.lte;
+      p.sort_by = "first_air_date.desc";
+    }
   } else if (list === "popular") {
     p.sort_by = "popularity.desc";
   } else if (list === "classics") {
@@ -188,13 +211,78 @@ async function getSearch(type, query, skip) {
   const rank = (it) =>
     it.original_language === "hi" ? 0 : it.original_language === "en" ? 1 : 2;
 
-  // Sort stable hai, isliye har group ke andar TMDB ka relevance order bana rehta hai
   const sorted = [...(data.results || [])].sort((a, b) => rank(a) - rank(b));
 
   const metas = (
     await Promise.all(sorted.map((i) => toMeta(i, type, ONLY_ON_OTT_IN_SEARCH)))
   ).filter(Boolean);
   return { metas };
+}
+
+// Title khulne par detail (movie info / series ke episodes)
+async function getMeta(type, imdbId) {
+  const kind = type === "movie" ? "movie" : "tv";
+  const found = await tmdb(
+    `/find/${imdbId}?api_key=${KEY}&external_source=imdb_id&language=en-US`
+  );
+  const hit = (kind === "movie" ? found.movie_results : found.tv_results || [])[0];
+  if (!hit) return null;
+
+  const d = await tmdb(
+    `/${kind}/${hit.id}?api_key=${KEY}&language=en-US&append_to_response=credits`
+  );
+  const date = d.release_date || d.first_air_date || "";
+  const crew = (d.credits && d.credits.crew) || [];
+  const cast = (d.credits && d.credits.cast) || [];
+
+  const meta = {
+    id: imdbId,
+    type,
+    name: d.title || d.name,
+    poster: d.poster_path ? `https://image.tmdb.org/t/p/w500${d.poster_path}` : undefined,
+    background: d.backdrop_path
+      ? `https://image.tmdb.org/t/p/w1280${d.backdrop_path}`
+      : undefined,
+    description: d.overview,
+    releaseInfo: date.slice(0, 4),
+    released: date ? new Date(date).toISOString() : undefined,
+    genres: (d.genres || []).map((g) => g.name),
+    cast: cast.slice(0, 10).map((c) => c.name),
+    director: crew.filter((c) => c.job === "Director").map((c) => c.name),
+    imdbRating: d.vote_average ? d.vote_average.toFixed(1) : undefined
+  };
+
+  if (kind === "movie") {
+    if (d.runtime) meta.runtime = `${d.runtime} min`;
+    return meta;
+  }
+
+  // Series: har season ke episodes
+  const seasons = (d.seasons || []).filter((s) => s.season_number > 0).slice(0, 40);
+  const seasonData = await Promise.all(
+    seasons.map((s) =>
+      tmdb(`/tv/${hit.id}/season/${s.season_number}?api_key=${KEY}&language=en-US`).catch(
+        () => null
+      )
+    )
+  );
+
+  meta.videos = [];
+  for (const sd of seasonData) {
+    if (!sd || !sd.episodes) continue;
+    for (const e of sd.episodes) {
+      meta.videos.push({
+        id: `${imdbId}:${e.season_number}:${e.episode_number}`,
+        title: e.name || `Episode ${e.episode_number}`,
+        season: e.season_number,
+        episode: e.episode_number,
+        released: new Date(e.air_date || date || "2000-01-01").toISOString(),
+        overview: e.overview || undefined,
+        thumbnail: e.still_path ? `https://image.tmdb.org/t/p/w300${e.still_path}` : undefined
+      });
+    }
+  }
+  return meta;
 }
 
 module.exports = async (req, res) => {
@@ -209,10 +297,22 @@ module.exports = async (req, res) => {
     return res.status(200).send(JSON.stringify(manifest));
   }
 
+  const mm = path.match(/^\/meta\/(movie|series)\/([^/]+)\.json$/);
+  if (mm) {
+    const [, type, id] = mm;
+    try {
+      const meta = await getMeta(type, decodeURIComponent(id));
+      if (!meta) return res.status(404).send(JSON.stringify({ meta: null }));
+      res.setHeader("Cache-Control", "public, s-maxage=43200, stale-while-revalidate=86400");
+      return res.status(200).send(JSON.stringify({ meta }));
+    } catch (e) {
+      return res.status(404).send(JSON.stringify({ meta: null }));
+    }
+  }
+
   const m = path.match(/^\/catalog\/(movie|series)\/([^/]+?)(?:\/([^/]+?))?\.json$/);
   if (m) {
     const [, type, list, extraStr] = m;
-    // extraStr abhi URL-encoded hai, jaise "search=dark%20knight&skip=20"
     const extra = Object.fromEntries(new URLSearchParams(extraStr || ""));
     const skip = parseInt(extra.skip || "0", 10) || 0;
 
