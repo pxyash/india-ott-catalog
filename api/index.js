@@ -11,6 +11,11 @@ const OPERATORS = [
   { slug: "sonyliv", label: "SonyLIV", ids: "237" },
   { slug: "appletv", label: "Apple TV+", ids: "350" }
 ];
+const ALL_PROVIDER_IDS = OPERATORS.map((o) => o.ids).join("|");
+
+// "In Theatres" ke liye Indian languages (English nahi)
+const INDIAN_LANGS = "hi|ta|te|ml|kn|bn|mr|pa|gu|or|as|ur";
+const THEATRE_DAYS = 45; // itne din purani release tak "in theatres" maana jayega
 
 const PAGE_SIZE = 20;
 const HINDI_PER_PAGE = 12;
@@ -21,16 +26,30 @@ const ONLY_ON_OTT_IN_SEARCH = false;
 
 const TYPE_LABEL = { movie: "Movies", series: "Series" };
 
+const SPECIAL_ROWS = [
+  { id: "in-theatres", type: "movie", name: "In Theatres • Indian Languages" },
+  { id: "ott-hindi-movies", type: "movie", name: "Latest on OTT • Hindi Movies" },
+  { id: "ott-hindi-series", type: "series", name: "Latest on OTT • Hindi Series" }
+];
+
 const manifest = {
   id: "community.india.ott.catalog",
-  version: "1.4.0",
+  version: "1.5.0",
   name: "India OTT Catalog",
   description:
-    "Operator-wise recently added (last 3 months) and older titles on major streaming platforms in India. Hindi first, then English. This product uses the TMDB API but is not endorsed or certified by TMDB.",
+    "In theatres, latest OTT Hindi movies and series, and operator-wise recently added and older titles on major streaming platforms in India. This product uses the TMDB API but is not endorsed or certified by TMDB.",
   resources: ["catalog", "meta"],
   types: ["movie", "series"],
   idPrefixes: ["tt"],
   catalogs: [
+    // 1) Pehle teen special rows
+    ...SPECIAL_ROWS.map((r) => ({
+      type: r.type,
+      id: r.id,
+      name: r.name,
+      extra: [{ name: "skip" }]
+    })),
+    // 2) Phir har operator ki 4 rows
     ...OPERATORS.flatMap((op) =>
       ["movie", "series"].flatMap((type) => [
         {
@@ -47,6 +66,7 @@ const manifest = {
         }
       ])
     ),
+    // 3) Search
     ...["movie", "series"].map((type) => ({
       type,
       id: "search",
@@ -64,19 +84,22 @@ async function tmdb(path) {
 }
 
 // ---------- Date helpers ----------
+const isoDate = (d) => d.toISOString().slice(0, 10);
+const daysAgo = (n) => isoDate(new Date(Date.now() - n * 86400000));
+
 // "Recently added" = is mahine ki 1 tareekh se 2 mahine pehle ki 1 tareekh tak (total 3 mahine)
 function boundaries() {
   const now = new Date();
   const y = now.getUTCFullYear();
   const m = now.getUTCMonth();
-  const iso = (d) => d.toISOString().slice(0, 10);
   return {
-    today: iso(now),
-    newStart: iso(new Date(Date.UTC(y, m - 2, 1))), // 3 mahine pehle ka start
-    oldEnd: iso(new Date(Date.UTC(y, m - 2, 0))) // uske ek din pehle tak = "older"
+    today: isoDate(now),
+    newStart: isoDate(new Date(Date.UTC(y, m - 2, 1))),
+    oldEnd: isoDate(new Date(Date.UTC(y, m - 2, 0)))
   };
 }
 
+// ---------- Operator rows ka query ----------
 function buildQuery(type, bucket, provider, page, lang) {
   const isMovie = type === "movie";
   const dateField = isMovie ? "primary_release_date" : "first_air_date";
@@ -90,7 +113,7 @@ function buildQuery(type, bucket, provider, page, lang) {
     with_watch_providers: provider,
     with_original_language: lang,
     include_adult: "false",
-    sort_by: `${dateField}.desc`, // sabse nayi sabse pehle
+    sort_by: `${dateField}.desc`,
     page: String(page)
   };
 
@@ -99,7 +122,7 @@ function buildQuery(type, bucket, provider, page, lang) {
     p[`${dateField}.lte`] = b.today;
   } else {
     p[`${dateField}.lte`] = b.oldEnd;
-    p["vote_count.gte"] = "10"; // bilkul anjaan titles hatane ke liye
+    p["vote_count.gte"] = "10";
   }
   return new URLSearchParams(p).toString();
 }
@@ -175,7 +198,7 @@ function dedupe(items) {
   return items.filter((it) => (seen.has(it.id) ? false : (seen.add(it.id), true)));
 }
 
-// ---------- Catalog ----------
+// ---------- Operator catalog ----------
 async function getCatalog(type, op, bucket, skip) {
   const kind = type === "movie" ? "movie" : "tv";
   const pageIndex = Math.floor(skip / PAGE_SIZE);
@@ -187,6 +210,84 @@ async function getCatalog(type, op, bucket, skip) {
 
   const merged = dedupe([...hindi, ...english]);
   const metas = (await Promise.all(merged.map((i) => toMeta(i, type, false)))).filter(Boolean);
+  return { metas };
+}
+
+// ---------- Teen special rows ----------
+function specialParams(id, page, fallback) {
+  const today = isoDate(new Date());
+  const base = {
+    api_key: KEY,
+    language: "en-US",
+    include_adult: "false",
+    page: String(page)
+  };
+
+  if (id === "in-theatres") {
+    return {
+      ...base,
+      region: "IN",
+      with_release_type: "2|3", // theatrical
+      "release_date.gte": daysAgo(THEATRE_DAYS),
+      "release_date.lte": today,
+      with_original_language: INDIAN_LANGS,
+      sort_by: "primary_release_date.desc"
+    };
+  }
+
+  if (id === "ott-hindi-movies") {
+    const p = {
+      ...base,
+      watch_region: "IN",
+      with_watch_providers: ALL_PROVIDER_IDS,
+      with_watch_monetization_types: "flatrate",
+      with_original_language: "hi"
+    };
+    if (!fallback) {
+      // India mein digital (OTT) release date ke hisaab se
+      p.region = "IN";
+      p.with_release_type = "4";
+      p["release_date.lte"] = today;
+      p.sort_by = "release_date.desc";
+    } else {
+      // Digital date data na mile to normal release date se
+      p["primary_release_date.lte"] = today;
+      p["primary_release_date.gte"] = daysAgo(365);
+      p.sort_by = "primary_release_date.desc";
+    }
+    return p;
+  }
+
+  // ott-hindi-series
+  return {
+    ...base,
+    watch_region: "IN",
+    with_watch_providers: ALL_PROVIDER_IDS,
+    with_watch_monetization_types: "flatrate",
+    with_original_language: "hi",
+    "first_air_date.lte": today,
+    sort_by: "first_air_date.desc"
+  };
+}
+
+async function getSpecial(id, skip) {
+  const page = Math.floor(skip / PAGE_SIZE) + 1;
+  const type = id === "ott-hindi-series" ? "series" : "movie";
+  const kind = type === "movie" ? "movie" : "tv";
+
+  const run = (fallback) =>
+    tmdb(`/discover/${kind}?${new URLSearchParams(specialParams(id, page, fallback))}`)
+      .then((d) => d.results || [])
+      .catch(() => []);
+
+  let results = await run(false);
+  if (!results.length && page === 1 && id === "ott-hindi-movies") {
+    results = await run(true);
+  }
+
+  const metas = (await Promise.all(dedupe(results).map((i) => toMeta(i, type, false)))).filter(
+    Boolean
+  );
   return { metas };
 }
 
@@ -331,6 +432,9 @@ module.exports = async (req, res) => {
           data = await getSearch(type, extra.search, skip);
           res.setHeader("Cache-Control", "public, s-maxage=600");
         }
+      } else if (SPECIAL_ROWS.some((r) => r.id === id && r.type === type)) {
+        data = await getSpecial(id, skip);
+        res.setHeader("Cache-Control", "public, s-maxage=3600, stale-while-revalidate=86400");
       } else {
         const sm = id.match(/^(.+)-(new|old)$/);
         const op = sm && OPERATORS.find((o) => o.slug === sm[1]);
