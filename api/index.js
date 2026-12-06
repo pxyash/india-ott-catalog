@@ -5,7 +5,7 @@ const TMDB = "https://api.themoviedb.org/3";
 const PROVIDERS = {
   "Netflix": 8,
   "Prime Video": 119,
-  "JioHotstar": 122,
+  "JioHotstar": "2336|122",
   "ZEE5": 232,
   "SonyLIV": 237,
   "Apple TV+": 350
